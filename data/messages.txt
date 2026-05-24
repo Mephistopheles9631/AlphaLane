@@ -1,0 +1,4 @@
+noise message that should not parse
+SIGNAL: BUY SOL @ 155.42
+SIGNAL: SELL ETH @ 2800.00
+SIGNAL: BUY DOGE @ 0.15

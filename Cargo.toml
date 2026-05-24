@@ -1,0 +1,23 @@
+[package]
+name = "signalforge"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+screen-capture = ["dep:screenshots", "dep:tempfile"]
+
+[dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive"] }
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+screenshots = { version = "0.8", optional = true }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = { version = "3.23", optional = true }
+tokio = { version = "1.47", features = ["macros", "rt-multi-thread", "time"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }

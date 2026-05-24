@@ -1,0 +1,42 @@
+[parser]
+
+[[parser.rules]]
+name = "default_signal"
+pattern = "SIGNAL:\\s*(?<side>BUY|SELL)\\s+(?<token>[A-Za-z0-9_]+)\\s*@\\s*(?<price>[0-9]+(?:\\.[0-9]+)?)"
+min_confidence = 0.95
+
+[risk]
+dry_run = true
+allowlist_tokens = ["SOL", "ETH", "BTC"]
+min_confidence = 0.9
+max_price = 1000000.0
+cooldown_secs = 30
+
+[execution]
+dex_api_url = "https://example-dex-api.local/orders"
+api_key = "replace-me"
+
+[capture]
+display_index = 0
+x = 0
+y = 0
+width = 900
+height = 500
+poll_interval_ms = 800
+ocr_lang = "eng"
+keywords = ["signal", "buy", "sell", "token", "price"]
+
+[capture.analysis]
+provider = "local"
+prompt = "Detect trade-like text patterns. Return JSON only."
+
+[capture.analysis.claude]
+api_key_env = "ANTHROPIC_API_KEY"
+endpoint = "https://api.anthropic.com/v1/messages"
+model = "claude-3-5-sonnet-latest"
+max_tokens = 512
+
+[capture.preprocessing]
+enabled = true
+threshold = 160
+invert = false
