@@ -16,6 +16,10 @@ cooldown_secs = 30
 dex_api_url = "https://example-dex-api.local/orders"
 api_key = "replace-me"
 
+[assistant]
+poll_interval_secs = 30
+interests = ["trading signals", "coding help", "social media ideas"]
+
 [capture]
 display_index = 0
 x = 0
@@ -27,13 +31,15 @@ ocr_lang = "eng"
 keywords = ["signal", "buy", "sell", "token", "price"]
 
 [capture.analysis]
-provider = "local"
+provider = "claude"
 prompt = "Detect trade-like text patterns. Return JSON only."
 
 [capture.analysis.claude]
+# Optional config key; leave empty when embedding key into executable at build time.
+# api_key = "replace-with-your-anthropic-key"
 api_key_env = "ANTHROPIC_API_KEY"
 endpoint = "https://api.anthropic.com/v1/messages"
-model = "claude-3-5-sonnet-latest"
+model = "claude-sonnet-4-6"
 max_tokens = 512
 
 [capture.preprocessing]

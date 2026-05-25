@@ -7,8 +7,28 @@ pub struct AppConfig {
     pub parser: ParserConfig,
     pub risk: RiskConfig,
     pub execution: ExecutionConfig,
+    #[cfg(feature = "desktop-assistant")]
+    pub assistant: Option<AssistantConfig>,
     #[cfg(feature = "screen-capture")]
     pub capture: Option<CaptureConfig>,
+}
+
+#[cfg(feature = "desktop-assistant")]
+#[derive(Debug, Clone, Deserialize)]
+pub struct AssistantConfig {
+    pub poll_interval_secs: Option<u64>,
+    pub interests: Option<Vec<String>>,
+}
+
+#[cfg(feature = "desktop-assistant")]
+impl AssistantConfig {
+    pub fn poll_interval_secs(&self) -> u64 {
+        self.poll_interval_secs.unwrap_or(30)
+    }
+
+    pub fn interests(&self) -> Vec<String> {
+        self.interests.clone().unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -72,6 +92,7 @@ pub struct AnalysisConfig {
 #[cfg(feature = "screen-capture")]
 #[derive(Debug, Clone, Deserialize)]
 pub struct ClaudeConfig {
+    pub api_key: Option<String>,
     pub api_key_env: Option<String>,
     pub endpoint: Option<String>,
     pub model: Option<String>,

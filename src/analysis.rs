@@ -5,10 +5,13 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::{env, fs, path::Path};
 
-use crate::{config::{CaptureConfig, ClaudeConfig}, keyword::text_contains_keywords};
+use crate::{
+    config::{CaptureConfig, ClaudeConfig},
+    keyword::text_contains_keywords,
+};
 
 const DEFAULT_CLAUDE_ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
-const DEFAULT_CLAUDE_MODEL: &str = "claude-3-5-sonnet-latest";
+const DEFAULT_CLAUDE_MODEL: &str = "claude-sonnet-4-6";
 const DEFAULT_CLAUDE_MAX_TOKENS: u32 = 512;
 
 pub struct AnalysisResult {
@@ -76,6 +79,7 @@ fn analyze_local(cfg: &CaptureConfig, ocr_text: &str) -> Result<AnalysisResult> 
 
 pub struct ClaudeVisionEngine {
     client: reqwest::Client,
+    api_key: Option<String>,
     api_key_env: String,
     endpoint: String,
     model: String,
@@ -86,6 +90,7 @@ impl ClaudeVisionEngine {
     pub fn new(cfg: ClaudeConfig) -> Self {
         Self {
             client: reqwest::Client::new(),
+            api_key: cfg.api_key,
             api_key_env: cfg.api_key_env.unwrap_or_else(|| "ANTHROPIC_API_KEY".to_string()),
             endpoint: cfg.endpoint.unwrap_or_else(|| DEFAULT_CLAUDE_ENDPOINT.to_string()),
             model: cfg.model.unwrap_or_else(|| DEFAULT_CLAUDE_MODEL.to_string()),
@@ -99,8 +104,8 @@ impl ClaudeVisionEngine {
         ocr_text: &str,
         image_path: &Path,
     ) -> Result<AnalysisResult> {
-        let api_key = env::var(&self.api_key_env)
-            .with_context(|| format!("missing Claude API key in env var {}", self.api_key_env))?;
+        let api_key = resolve_api_key(self.api_key.as_deref(), &self.api_key_env)
+            .with_context(|| format!("missing Claude API key (checked api_key and env var {})", self.api_key_env))?;
         let image = fs::read(image_path)
             .with_context(|| format!("failed to read image {}", image_path.display()))?;
         let image_base64 = STANDARD.encode(image);
@@ -169,6 +174,31 @@ impl ClaudeVisionEngine {
             reason: decision.reason,
         })
     }
+}
+
+fn resolve_api_key(api_key: Option<&str>, api_key_env: &str) -> Result<String> {
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        return Ok(key.to_string());
+    }
+
+    // Backward compatibility: if api_key_env already contains a key value, use it directly.
+    if api_key_env.starts_with("sk-ant-") {
+        return Ok(api_key_env.to_string());
+    }
+
+    if let Some(key) = option_env!("ALPHALANE_EMBEDDED_ANTHROPIC_API_KEY")
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+    {
+        return Ok(key.to_string());
+    }
+
+    env::var(api_key_env).with_context(|| {
+        format!(
+            "missing Claude API key (checked api_key, embedded key, and env var {})",
+            api_key_env
+        )
+    })
 }
 
 fn default_prompt() -> String {
