@@ -26,6 +26,11 @@ tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 eframe = { version = "0.31", default-features = true, optional = true }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+rdev = "0.5"
+arboard = "3"
+windows-sys = { version = "0.59", features = ["Win32_UI_WindowsAndMessaging"] }
+
 [profile.release]
 lto = true
 codegen-units = 1

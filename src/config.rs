@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use std::{fs, path::Path};
+
+const EMBEDDED_APP_TOML: &str = include_str!("../config/app.toml");
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppConfig {
@@ -18,6 +19,7 @@ pub struct AppConfig {
 pub struct AssistantConfig {
     pub poll_interval_secs: Option<u64>,
     pub interests: Option<Vec<String>>,
+    pub bar_position: Option<String>,
 }
 
 #[cfg(feature = "desktop-assistant")]
@@ -28,6 +30,11 @@ impl AssistantConfig {
 
     pub fn interests(&self) -> Vec<String> {
         self.interests.clone().unwrap_or_default()
+    }
+
+    /// One of: "top" | "bottom" | "left" | "right"  (default "top")
+    pub fn bar_position(&self) -> &str {
+        self.bar_position.as_deref().unwrap_or("top")
     }
 }
 
@@ -131,11 +138,9 @@ impl CaptureConfig {
 }
 
 impl AppConfig {
-    pub fn load(path: &Path) -> Result<Self> {
-        let content = fs::read_to_string(path)
-            .with_context(|| format!("could not read config file {}", path.display()))?;
-        let parsed = toml::from_str::<Self>(&content)
-            .with_context(|| format!("invalid TOML in {}", path.display()))?;
+    pub fn load_embedded_default() -> Result<Self> {
+        let parsed = toml::from_str::<Self>(EMBEDDED_APP_TOML)
+            .context("invalid embedded default config (config/app.toml)")?;
         Ok(parsed)
     }
 }

@@ -19,7 +19,7 @@ use anyhow::{Context, Result};
 use clap::Parser as ClapParser;
 use config::AppConfig;
 use engine::MonitorEngine;
-use std::path::{Path, PathBuf};
+use std::{fs::OpenOptions, io::Write, path::PathBuf};
 use tracing::{info, warn};
 use tracing_subscriber::prelude::*;
 
@@ -46,19 +46,25 @@ struct Cli {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() {
+    if let Err(err) = run_app().await {
+        report_fatal_startup_error(&err);
+        std::process::exit(1);
+    }
+}
+
+async fn run_app() -> Result<()> {
     load_dotenv();
     let _log_guard = init_tracing();
 
     let cli = Cli::parse();
-    let resolved_config = resolve_config_path(&cli.config);
-    let cfg = AppConfig::load(&resolved_config).with_context(|| {
-        format!(
-            "failed to load config from {} (requested: {})",
-            resolved_config.display(),
-            cli.config.display()
-        )
-    })?;
+    if cli.config != PathBuf::from("config/app.toml") {
+        warn!(
+            "--config is ignored in this build; using embedded default config instead"
+        );
+    }
+    let cfg = AppConfig::load_embedded_default()
+        .context("failed to load embedded default config")?;
 
     let should_default_assistant = cli.feed_file.is_none() && !cli.capture;
 
@@ -117,6 +123,72 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn report_fatal_startup_error(err: &anyhow::Error) {
+    let rendered = format!("AlphaLane failed to start.\n\nError:\n{err:#}");
+    eprintln!("{rendered}");
+
+    if let Ok(path) = write_bootstrap_error_log(&rendered) {
+        eprintln!("wrote startup error log to {}", path.display());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        show_windows_error_dialog(&rendered);
+    }
+}
+
+fn write_bootstrap_error_log(message: &str) -> Result<PathBuf> {
+    let log_path = startup_error_log_path();
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("failed to open startup log at {}", log_path.display()))?;
+    writeln!(file, "\n=== {} ===", chrono_like_timestamp())
+        .context("failed to write startup log header")?;
+    writeln!(file, "{message}")
+        .context("failed to write startup log body")?;
+    Ok(log_path)
+}
+
+fn startup_error_log_path() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        return dir.join("alphalane-startup.log");
+    }
+    PathBuf::from("alphalane-startup.log")
+}
+
+fn chrono_like_timestamp() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(dur) => format!("unix:{}", dur.as_secs()),
+        Err(_) => "unix:0".to_string(),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn show_windows_error_dialog(message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SYSTEMMODAL, MessageBoxW};
+
+    let title_utf16: Vec<u16> = "AlphaLane Startup Error"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let msg_utf16: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+
+    // SAFETY: pointers are valid for the duration of the call and are null-terminated UTF-16.
+    unsafe {
+        let _ = MessageBoxW(
+            std::ptr::null_mut(),
+            msg_utf16.as_ptr(),
+            title_utf16.as_ptr(),
+            MB_OK | MB_ICONERROR | MB_SYSTEMMODAL,
+        );
+    }
+}
+
 fn load_dotenv() {
     // Try .env in current working directory first.
     if dotenvy::dotenv().is_ok() {
@@ -165,29 +237,3 @@ fn init_tracing() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     Some(guard)
 }
 
-fn resolve_config_path(requested: &Path) -> PathBuf {
-    if requested.exists() {
-        return requested.to_path_buf();
-    }
-
-    if requested.is_relative() {
-        if let Ok(exe_path) = std::env::current_exe() {
-            if let Some(exe_dir) = exe_path.parent() {
-                let beside_exe = exe_dir.join(requested);
-                if beside_exe.exists() {
-                    return beside_exe;
-                }
-
-                // Packaged builds may ship app.toml next to the exe.
-                if requested == Path::new("config/app.toml") {
-                    let direct = exe_dir.join("app.toml");
-                    if direct.exists() {
-                        return direct;
-                    }
-                }
-            }
-        }
-    }
-
-    requested.to_path_buf()
-}

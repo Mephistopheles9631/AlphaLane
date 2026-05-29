@@ -16,20 +16,133 @@ use std::{
         mpsc::{self, Receiver, Sender},
         Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tempfile::Builder;
+use tokio::sync::mpsc as tokio_mpsc;
 use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
 
 use crate::{
     config::{AppConfig, AssistantConfig, CaptureConfig},
-    ocr::{run_tesseract, tesseract_probe},
 };
 
 const DEFAULT_CLAUDE_ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
 const DEFAULT_CLAUDE_MODEL: &str = "claude-sonnet-4-6";
 const DEFAULT_MAX_TOKENS: u32 = 700;
+const CAROUSEL_AUTOPLAY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Raw RGBA image bytes captured by the native snipping tool / clipboard.
+struct SnipData {
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+}
+
+/// Compute bar window geometry: returns (x, y, width, height) in logical pixels.
+fn bar_geometry(display_index: usize, position: &str, expanded: bool) -> (f32, f32, f32, f32) {
+    let (sw, sh, sx, sy) = Screen::all()
+        .ok()
+        .and_then(|screens| screens.into_iter().nth(display_index))
+        .map(|screen| {
+            let di = screen.display_info;
+            let sf = di.scale_factor.max(0.25);
+            (
+                di.width as f32 / sf,
+                di.height as f32 / sf,
+                di.x as f32 / sf,
+                di.y as f32 / sf,
+            )
+        })
+        .unwrap_or((1920.0, 1080.0, 0.0, 0.0));
+
+    const BAR_THIN: f32 = 46.0;
+    const BAR_THIN_EXPANDED: f32 = 210.0;
+    const BAR_SIDE: f32 = 220.0;
+    const BAR_SIDE_EXPANDED: f32 = 320.0;
+    match position {
+        "bottom" => {
+            let h = if expanded { BAR_THIN_EXPANDED } else { BAR_THIN }
+                .min((sh - 4.0).max(BAR_THIN));
+            (sx, sy + sh - h, sw, h)
+        }
+        "left" => {
+            let w = if expanded { BAR_SIDE_EXPANDED } else { BAR_SIDE }
+                .min((sw - 4.0).max(BAR_THIN));
+            (sx, sy, w, sh)
+        }
+        "right" => {
+            let w = if expanded { BAR_SIDE_EXPANDED } else { BAR_SIDE }
+                .min((sw - 4.0).max(BAR_THIN));
+            (sx + sw - w, sy, w, sh)
+        }
+        _ => {
+            let h = if expanded { BAR_THIN_EXPANDED } else { BAR_THIN }
+                .min((sh - 4.0).max(BAR_THIN));
+            (sx, sy, sw, h)
+        } // "top" default
+    }
+}
+
+/// Clip a string to at most `max_chars` bytes (UTF-8-safe).
+fn truncate_str(s: &str, max_chars: usize) -> &str {
+    if s.len() <= max_chars {
+        return s;
+    }
+    let mut end = max_chars.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn prettify_response_text(raw: &str) -> String {
+    let mut trimmed = raw.trim().to_string();
+    if trimmed.starts_with("```") {
+        trimmed = strip_markdown_fences(&trimmed);
+    }
+    let trimmed = trimmed.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(obj) = value.as_object()
+    {
+        let mut parts = Vec::new();
+        for (k, v) in obj {
+            match v {
+                serde_json::Value::String(s) if !s.trim().is_empty() => {
+                    if matches!(k.as_str(), "summary" | "context_response" | "reason") {
+                        parts.push(s.trim().to_string());
+                    }
+                }
+                serde_json::Value::Array(arr) if !arr.is_empty() => {
+                    let joined = arr
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::trim))
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if !joined.is_empty() {
+                        parts.push(joined);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !parts.is_empty() {
+            return parts.join("    •    ");
+        }
+    }
+
+    trimmed
+        .split('\n')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("    •    ")
+}
 
 pub async fn run_desktop_assistant(cfg: &AppConfig) -> Result<()> {
     info!("starting desktop assistant runtime");
@@ -41,12 +154,20 @@ pub async fn run_desktop_assistant(cfg: &AppConfig) -> Result<()> {
     let assistant_cfg = cfg.assistant.clone().unwrap_or(AssistantConfig {
         poll_interval_secs: Some(30),
         interests: None,
+        bar_position: None,
     });
 
     let (tx, rx) = mpsc::channel::<UiEvent>();
+    // On-demand snip channel: UI → worker
+    let (snip_tx, snip_rx) = tokio_mpsc::channel::<SnipData>(4);
     let running = Arc::new(AtomicBool::new(true));
+    let monitor_enabled = Arc::new(AtomicBool::new(false));
+    let display_selected = Arc::new(AtomicBool::new(false));
     let worker_running = Arc::clone(&running);
+    let worker_monitor_enabled = Arc::clone(&monitor_enabled);
+    let worker_display_selected = Arc::clone(&display_selected);
     let display_index = capture_cfg.display_index;
+    let bar_position = assistant_cfg.bar_position().to_string();
     let capture_target = Arc::new(Mutex::new(CaptureTarget {
         display_index,
         x: capture_cfg.x,
@@ -60,33 +181,109 @@ pub async fn run_desktop_assistant(cfg: &AppConfig) -> Result<()> {
         let _ = tx.send(UiEvent::Health(check));
     }
 
+    // Clone before moving tx into worker
+    let ui_event_tx = tx.clone();
+    start_hotkey_listener(tx.clone());
+
     let worker_target = Arc::clone(&capture_target);
     tokio::spawn(async move {
-        if let Err(err) = assistant_worker_loop(capture_cfg, assistant_cfg, tx, worker_running, worker_target).await {
+        if let Err(err) = assistant_worker_loop(
+            capture_cfg,
+            assistant_cfg,
+            tx,
+            worker_running,
+            worker_target,
+            snip_rx,
+            worker_monitor_enabled,
+            worker_display_selected,
+        )
+        .await
+        {
             error!(error = %err, "assistant worker stopped with error");
         }
     });
 
     let app_running = Arc::clone(&running);
     let ui_target = Arc::clone(&capture_target);
+    let (bar_x, bar_y, bar_w, bar_h) = bar_geometry(display_index, &bar_position, false);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("AlphaLane Assistant")
-            .with_inner_size([420.0, 320.0])
-            .with_resizable(true)
-            .with_always_on_top(),
+            .with_title("AlphaLane")
+            .with_inner_size([bar_w, bar_h])
+            .with_position(egui::pos2(bar_x, bar_y))
+            .with_decorations(false)
+            .with_always_on_top()
+            .with_resizable(false),
         ..Default::default()
     };
 
     eframe::run_native(
-        "AlphaLane Assistant",
+        "AlphaLane",
         options,
-        Box::new(|_cc| Ok(Box::new(AssistantUi::new(rx, app_running, ui_target)))),
+        Box::new(|_cc| {
+            Ok(Box::new(AssistantUi::new(
+                rx,
+                app_running,
+                ui_target,
+                ui_event_tx,
+                snip_tx,
+                bar_position,
+                monitor_enabled,
+                display_selected,
+            )))
+        }),
     )
     .map_err(|err| anyhow!("assistant UI failed: {err}"))?;
 
     running.store(false, Ordering::Relaxed);
     Ok(())
+}
+
+fn start_hotkey_listener(tx: Sender<UiEvent>) {
+    #[cfg(target_os = "windows")]
+    std::thread::spawn(move || {
+        use std::collections::HashSet;
+
+        use rdev::{listen, Event, EventType, Key};
+
+        let mut pressed: HashSet<Key> = HashSet::new();
+        let mut snip_armed = true;
+
+        let callback = move |event: Event| {
+            match event.event_type {
+                EventType::KeyPress(key) => {
+                    pressed.insert(key);
+                    let ctrl_down = pressed.contains(&Key::ControlLeft) || pressed.contains(&Key::ControlRight);
+                    let shift_down = pressed.contains(&Key::ShiftLeft) || pressed.contains(&Key::ShiftRight);
+                    if snip_armed && ctrl_down && shift_down && key == Key::KeyS {
+                        snip_armed = false;
+                        let _ = tx.send(UiEvent::OpenFullscreenSnip);
+                    }
+                }
+                EventType::KeyRelease(key) => {
+                    pressed.remove(&key);
+                    if !pressed.contains(&Key::ControlLeft)
+                        && !pressed.contains(&Key::ControlRight)
+                        && !pressed.contains(&Key::ShiftLeft)
+                        && !pressed.contains(&Key::ShiftRight)
+                    {
+                        snip_armed = true;
+                    }
+                }
+                _ => {}
+            }
+        };
+
+        if let Err(err) = listen(callback) {
+            error!(error = ?err, "global hotkey listener stopped");
+        }
+    });
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = tx;
+        info!("global hotkey listener disabled on non-Windows targets");
+    }
 }
 
 async fn assistant_worker_loop(
@@ -95,6 +292,9 @@ async fn assistant_worker_loop(
     tx: Sender<UiEvent>,
     running: Arc<AtomicBool>,
     capture_target: Arc<Mutex<CaptureTarget>>,
+    mut snip_rx: tokio_mpsc::Receiver<SnipData>,
+    monitor_enabled: Arc<AtomicBool>,
+    display_selected: Arc<AtomicBool>,
 ) -> Result<()> {
     let screens = Screen::all().context("failed to enumerate displays")?;
     info!(screen_count = screens.len(), "enumerated displays for assistant capture");
@@ -108,23 +308,83 @@ async fn assistant_worker_loop(
     let poll_interval = Duration::from_secs(30);
     let interests = assistant_cfg.interests();
     let mut last_hash: Option<u64> = None;
-    let mut ocr_available = tesseract_probe().is_ok();
-
-    if !ocr_available {
-        warn!("tesseract not available; assistant will continue with image-only analysis");
-        let _ = tx.send(UiEvent::Health(HealthUpdate {
-            name: "Tesseract OCR".to_string(),
-            ok: false,
-            detail: "tesseract not available; running in image-only fallback mode".to_string(),
-        }));
-    }
 
     let _ = tx.send(UiEvent::Status(format!(
-        "Assistant started. Capturing every 30 seconds (configured: {}s).",
+        "Assistant started. Auto-monitor is OFF (configured interval: {}s). Select display + enable monitor in Settings.",
         configured_poll_interval
     )));
 
+    let idle_sleep = Duration::from_millis(350);
+    let mut monitor_hint_sent = false;
+    let mut display_hint_sent = false;
+
     while running.load(Ordering::Relaxed) {
+        if !monitor_enabled.load(Ordering::Relaxed) {
+            if !monitor_hint_sent {
+                let _ = tx.send(UiEvent::Status(
+                    "Auto-monitor paused. Enable it in Settings to check every 30 seconds.".to_string(),
+                ));
+                monitor_hint_sent = true;
+            }
+
+            tokio::select! {
+                biased;
+
+                Some(snip) = snip_rx.recv() => {
+                    if let Err(err) = process_snip_capture(
+                        &snip, &claude, &interests, &tx,
+                    ).await {
+                        let _ = tx.send(UiEvent::Status(format!("Snip analysis failed: {err}")));
+                    }
+                }
+
+                _ = sleep(idle_sleep) => {}
+            }
+            continue;
+        }
+        monitor_hint_sent = false;
+
+        if !display_selected.load(Ordering::Relaxed) {
+            if !display_hint_sent {
+                let _ = tx.send(UiEvent::Status(
+                    "Select a display in Settings before auto-monitor can call Claude.".to_string(),
+                ));
+                display_hint_sent = true;
+            }
+
+            tokio::select! {
+                biased;
+
+                Some(snip) = snip_rx.recv() => {
+                    if let Err(err) = process_snip_capture(
+                        &snip, &claude, &interests, &tx,
+                    ).await {
+                        let _ = tx.send(UiEvent::Status(format!("Snip analysis failed: {err}")));
+                    }
+                }
+
+                _ = sleep(idle_sleep) => {}
+            }
+            continue;
+        }
+        display_hint_sent = false;
+
+        // On-demand snip takes priority over the polling timer.
+        tokio::select! {
+            biased;
+
+            Some(snip) = snip_rx.recv() => {
+                if let Err(err) = process_snip_capture(
+                    &snip, &claude, &interests, &tx,
+                ).await {
+                    let _ = tx.send(UiEvent::Status(format!("Snip analysis failed: {err}")));
+                }
+                continue;
+            }
+
+            _ = sleep(poll_interval) => {}
+        }
+
         debug!("capturing assistant frame");
 
         let target = read_capture_target(&capture_target);
@@ -142,56 +402,17 @@ async fn assistant_worker_loop(
             .capture_area(target.x, target.y, target.width, target.height)
             .context("screen capture failed")?;
 
-        let preprocessed = if capture_cfg.preprocess_enabled() {
-            preprocess_for_ocr(
-                image,
-                capture_cfg.preprocess_threshold(),
-                capture_cfg.preprocess_invert(),
-            )
-        } else {
-            image
-        };
-
         let temp = Builder::new()
             .prefix("assistant-frame-")
             .suffix(".png")
             .tempfile()
             .context("failed to allocate temp image")?;
 
-        preprocessed
+        image
             .save(temp.path())
             .context("failed to save frame to temp file")?;
 
-        let normalized = if ocr_available {
-            match run_tesseract(temp.path(), &capture_cfg.ocr_lang) {
-                Ok(ocr_text) => {
-                    let _ = tx.send(UiEvent::Health(HealthUpdate {
-                        name: "Tesseract OCR".to_string(),
-                        ok: true,
-                        detail: format!("OCR command succeeded with language '{}'", capture_cfg.ocr_lang),
-                    }));
-                    normalize_text(&ocr_text)
-                }
-                Err(err) => {
-                    warn!(error = %err, "tesseract failed; switching assistant to image-only fallback");
-                    ocr_available = false;
-                    let _ = tx.send(UiEvent::Health(HealthUpdate {
-                        name: "Tesseract OCR".to_string(),
-                        ok: false,
-                        detail: format!("OCR failed; using image-only fallback: {err}"),
-                    }));
-                    String::new()
-                }
-            }
-        } else {
-            String::new()
-        };
-
-        let current_hash = if normalized.is_empty() {
-            bytes_hash(preprocessed.as_raw())
-        } else {
-            text_hash(&normalized)
-        };
+        let current_hash = bytes_hash(image.as_raw());
         if last_hash.is_none() {
             last_hash = Some(current_hash);
             info!("assistant baseline frame captured");
@@ -213,11 +434,7 @@ async fn assistant_worker_loop(
         info!("screen text change detected, requesting Claude analysis");
         let _ = tx.send(UiEvent::Status("Change detected. Asking Claude for insights...".to_string()));
 
-        let analysis_input = if normalized.is_empty() {
-            "[OCR unavailable or no readable text in frame]"
-        } else {
-            &normalized
-        };
+        let analysis_input = "[Image-only analysis mode: OCR disabled]";
 
         match claude.analyze(temp.path(), analysis_input, &interests).await {
             Ok(analysis) => {
@@ -238,77 +455,40 @@ async fn assistant_worker_loop(
     Ok(())
 }
 
-fn normalize_text(input: &str) -> String {
-    input
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn text_hash(value: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    value.hash(&mut hasher);
-    hasher.finish()
-}
-
 fn bytes_hash(value: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
     value.hash(&mut hasher);
     hasher.finish()
 }
 
-fn preprocess_for_ocr(
-    mut rgba: screenshots::image::RgbaImage,
-    threshold: u8,
-    invert: bool,
-) -> screenshots::image::RgbaImage {
-    let mut min_luma = u8::MAX;
-    let mut max_luma = u8::MIN;
-
-    for pixel in rgba.pixels() {
-        let luma = rgb_to_luma(pixel.0[0], pixel.0[1], pixel.0[2]);
-        min_luma = min_luma.min(luma);
-        max_luma = max_luma.max(luma);
-    }
-
-    let range = max_luma.saturating_sub(min_luma).max(1);
-    for pixel in rgba.pixels_mut() {
-        let luma = rgb_to_luma(pixel.0[0], pixel.0[1], pixel.0[2]);
-        let normalized =
-            ((u16::from(luma.saturating_sub(min_luma)) * 255) / u16::from(range)) as u8;
-        let mut bw = if normalized >= threshold { 255 } else { 0 };
-        if invert {
-            bw = 255 - bw;
-        }
-        pixel.0 = [bw, bw, bw, 255];
-    }
-
-    rgba
-}
-
-fn rgb_to_luma(r: u8, g: u8, b: u8) -> u8 {
-    ((u16::from(r) * 77 + u16::from(g) * 150 + u16::from(b) * 29) >> 8) as u8
-}
-
 struct AssistantUi {
     rx: Receiver<UiEvent>,
     running: Arc<AtomicBool>,
     capture_target: Arc<Mutex<CaptureTarget>>,
+    /// Sends on-demand snip images to the worker for analysis.
+    #[cfg(target_os = "windows")]
+    snip_tx: tokio_mpsc::Sender<SnipData>,
+    /// Allows background threads to post UiEvents back (e.g. SnipDone).
+    #[cfg(target_os = "windows")]
+    ui_event_tx: Sender<UiEvent>,
+    monitor_enabled: Arc<AtomicBool>,
+    display_selected: Arc<AtomicBool>,
+    bar_position: String,
+    details_expanded: bool,
+    snip_in_progress: bool,
     status: String,
     summary: String,
     context_response: String,
     help_question: String,
     signals: Vec<String>,
     suggestions: Vec<String>,
+    carousel_index: usize,
+    carousel_auto_play: bool,
+    response_cycle_complete: bool,
+    ticker_offset: f32,
+    ticker_last_tick: Instant,
+    last_carousel_advance: Instant,
     health: Vec<HealthUpdate>,
-    picker_open: bool,
-    picker_texture: Option<egui::TextureHandle>,
-    picker_image_size: [usize; 2],
-    drag_anchor: Option<egui::Pos2>,
-    drag_current: Option<egui::Pos2>,
-    fullscreen_snip_mode: bool,
 }
 
 impl AssistantUi {
@@ -316,24 +496,41 @@ impl AssistantUi {
         rx: Receiver<UiEvent>,
         running: Arc<AtomicBool>,
         capture_target: Arc<Mutex<CaptureTarget>>,
+        ui_event_tx: Sender<UiEvent>,
+        snip_tx: tokio_mpsc::Sender<SnipData>,
+        bar_position: String,
+        monitor_enabled: Arc<AtomicBool>,
+        display_selected: Arc<AtomicBool>,
     ) -> Self {
+        #[cfg(not(target_os = "windows"))]
+        let _ = (&ui_event_tx, &snip_tx);
+
         Self {
             rx,
             running,
             capture_target,
-            status: "Initializing assistant...".to_string(),
+            #[cfg(target_os = "windows")]
+            snip_tx,
+            #[cfg(target_os = "windows")]
+            ui_event_tx,
+            monitor_enabled,
+            display_selected,
+            bar_position,
+            details_expanded: false,
+            snip_in_progress: false,
+            status: "Initializing...".to_string(),
             summary: String::new(),
             context_response: String::new(),
             help_question: String::new(),
             signals: Vec::new(),
             suggestions: Vec::new(),
+            carousel_index: 0,
+            carousel_auto_play: true,
+            response_cycle_complete: false,
+            ticker_offset: 0.0,
+            ticker_last_tick: Instant::now(),
+            last_carousel_advance: Instant::now(),
             health: Vec::new(),
-            picker_open: false,
-            picker_texture: None,
-            picker_image_size: [0, 0],
-            drag_anchor: None,
-            drag_current: None,
-            fullscreen_snip_mode: false,
         }
     }
 
@@ -345,190 +542,484 @@ impl AssistantUi {
         }
     }
 
-    fn start_snip_picker(&mut self, ctx: &egui::Context, fullscreen: bool) {
-        let target = read_capture_target(&self.capture_target);
-        match capture_display_snapshot(target.display_index) {
-            Ok((image, size)) => {
-                self.picker_texture = Some(ctx.load_texture(
-                    "capture-region-picker",
-                    image,
-                    egui::TextureOptions::LINEAR,
-                ));
-                self.picker_image_size = size;
-                self.drag_anchor = None;
-                self.drag_current = None;
-                self.picker_open = !fullscreen;
-                self.fullscreen_snip_mode = fullscreen;
-                if fullscreen {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
-                    self.status = "Snip mode active. Drag to select, Enter to apply, Esc to cancel.".to_string();
-                }
-            }
-            Err(err) => {
-                self.status = format!("Failed to open capture selector: {err}");
-            }
-        }
+    fn is_vertical_bar(&self) -> bool {
+        matches!(self.bar_position.as_str(), "left" | "right")
     }
 
-    fn stop_fullscreen_snip(&mut self, ctx: &egui::Context, canceled: bool) {
-        self.fullscreen_snip_mode = false;
-        self.drag_anchor = None;
-        self.drag_current = None;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
-        if canceled {
-            self.status = "Capture selection canceled.".to_string();
-        }
+    fn apply_bar_viewport(&self, ctx: &egui::Context) {
+        let di = read_capture_target(&self.capture_target).display_index;
+        let (x, y, w, h) = bar_geometry(di, &self.bar_position, self.details_expanded);
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
     }
 
-    fn apply_selection_rect(&mut self, image_rect: egui::Rect, selection_rect: egui::Rect) {
-        let target_preview = map_selection_rect_to_capture_region(
-            image_rect,
-            selection_rect,
-            self.picker_image_size,
-            read_capture_target(&self.capture_target),
-        );
-        write_capture_target(&self.capture_target, target_preview);
-        self.status = format!(
-            "Capture area updated: display={} x={} y={} w={} h={}",
-            target_preview.display_index,
-            target_preview.x,
-            target_preview.y,
-            target_preview.width,
-            target_preview.height
-        );
-    }
-
-    fn render_fullscreen_snip(&mut self, ctx: &egui::Context) {
-        ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
-
-        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
-            self.stop_fullscreen_snip(ctx, true);
+    /// Spawn the native-snip background thread and mark capture in-progress.
+    #[cfg(target_os = "windows")]
+    fn trigger_snip(&mut self) {
+        if self.snip_in_progress {
             return;
         }
+        self.snip_in_progress = true;
+        self.status = "Use the snipping tool to select a region...".to_string();
+        let snip_tx = self.snip_tx.clone();
+        let ui_tx = self.ui_event_tx.clone();
+        std::thread::spawn(move || native_snip_and_capture(snip_tx, ui_tx));
+    }
 
-        let mut cancel_clicked = false;
-        let mut apply_clicked = false;
+    // ── bar renders ──────────────────────────────────────────────────────────
+
+    fn render_horizontal_bar(&mut self, ctx: &egui::Context) {
+        let title_color = egui::Color32::from_rgb(34, 211, 238);
+        let panel_fill = egui::Color32::from_rgb(11, 18, 32);
+        let panel_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(30, 41, 59));
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(egui::Color32::BLACK))
+            .frame(
+                egui::Frame::new()
+                    .fill(panel_fill)
+                    .stroke(panel_stroke)
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
+            )
             .show(ctx, |ui| {
-                let Some(texture) = self.picker_texture.as_ref() else {
-                    ui.label("No preview available.");
-                    return;
-                };
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        let actions_width = 220.0;
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(actions_width, 24.0),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                let close_btn = egui::Button::new(
+                                    egui::RichText::new("✕").small().color(egui::Color32::WHITE),
+                                )
+                                .fill(egui::Color32::from_rgb(185, 28, 28));
+                                if ui
+                                    .add(close_btn)
+                                    .on_hover_text("Close AlphaLane")
+                                    .clicked()
+                                {
+                                    self.running.store(false, Ordering::Relaxed);
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
 
-                let panel_rect = ui.max_rect();
-                let image_size = texture.size_vec2();
-                let scale = (panel_rect.width() / image_size.x)
-                    .min(panel_rect.height() / image_size.y)
-                    .max(0.1);
-                let draw_size = egui::vec2(image_size.x * scale, image_size.y * scale);
-                let image_rect = egui::Rect::from_center_size(panel_rect.center(), draw_size);
+                                let panel_label = if self.details_expanded { "▾" } else { "▸" };
+                                if ui
+                                    .small_button(panel_label)
+                                    .on_hover_text("Show/hide inline controls and response section")
+                                    .clicked()
+                                {
+                                    self.details_expanded = !self.details_expanded;
+                                    self.apply_bar_viewport(ctx);
+                                }
 
-                let response = ui.put(
-                    image_rect,
-                    egui::Image::new(texture)
-                        .fit_to_exact_size(draw_size)
-                        .sense(egui::Sense::click_and_drag()),
-                );
+                                #[cfg(target_os = "windows")]
+                                {
+                                    let label = if self.snip_in_progress { "⏳ Waiting…" } else { "✂ Snip" };
+                                    let color = if self.snip_in_progress {
+                                        egui::Color32::from_rgb(100, 116, 139)
+                                    } else {
+                                        egui::Color32::from_rgb(37, 99, 235)
+                                    };
+                                    let btn = egui::Button::new(egui::RichText::new(label).small()).fill(color);
+                                    if ui
+                                        .add(btn)
+                                        .on_hover_text("Open Windows snipping tool (Ctrl+Shift+S)")
+                                        .clicked()
+                                        && !self.snip_in_progress
+                                    {
+                                        self.trigger_snip();
+                                    }
+                                }
 
-                if response.drag_started() {
-                    self.drag_anchor = response.interact_pointer_pos();
-                    self.drag_current = self.drag_anchor;
-                }
+                                #[cfg(not(target_os = "windows"))]
+                                if ui.small_button("✂ Select").clicked() {
+                                    self.status = "Native snip is Windows-only; region selection not available here.".to_string();
+                                }
+                            },
+                        );
 
-                if response.dragged() {
-                    self.drag_current = response.interact_pointer_pos();
-                }
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new("⚡ AlphaLane")
+                                .color(title_color)
+                                .strong(),
+                        );
+                        ui.separator();
 
-                let painter = ui.painter();
-                painter.rect_filled(panel_rect, 0.0, egui::Color32::from_black_alpha(120));
+                        let (indicator, indicator_color) = if self.snip_in_progress {
+                            ("⏳", egui::Color32::YELLOW)
+                        } else if self.status.to_lowercase().contains("fail")
+                            || self.status.to_lowercase().contains("error")
+                        {
+                            ("●", egui::Color32::from_rgb(239, 68, 68))
+                        } else {
+                            ("●", egui::Color32::from_rgb(34, 197, 94))
+                        };
+                        egui::Frame::new()
+                            .fill(egui::Color32::from_rgb(15, 23, 42))
+                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(51, 65, 85)))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.colored_label(indicator_color, indicator);
+                                    ui.label(egui::RichText::new(truncate_str(&self.status, 110)).small());
+                                });
+                            });
+                    });
 
-                painter.text(
-                    egui::pos2(panel_rect.min.x + 20.0, panel_rect.min.y + 20.0),
-                    egui::Align2::LEFT_TOP,
-                    "Snip mode: drag to select, Enter to apply, Esc to cancel",
-                    egui::TextStyle::Heading.resolve(ui.style()),
-                    egui::Color32::WHITE,
-                );
-
-                if let Some(selection_rect) = current_drag_rect(self.drag_anchor, self.drag_current, image_rect) {
-                    let dim = egui::Color32::from_black_alpha(160);
-
-                    painter.rect_filled(
-                        egui::Rect::from_min_max(image_rect.min, egui::pos2(image_rect.max.x, selection_rect.min.y)),
-                        0.0,
-                        dim,
-                    );
-                    painter.rect_filled(
-                        egui::Rect::from_min_max(egui::pos2(image_rect.min.x, selection_rect.max.y), image_rect.max),
-                        0.0,
-                        dim,
-                    );
-                    painter.rect_filled(
-                        egui::Rect::from_min_max(egui::pos2(image_rect.min.x, selection_rect.min.y), egui::pos2(selection_rect.min.x, selection_rect.max.y)),
-                        0.0,
-                        dim,
-                    );
-                    painter.rect_filled(
-                        egui::Rect::from_min_max(egui::pos2(selection_rect.max.x, selection_rect.min.y), egui::pos2(image_rect.max.x, selection_rect.max.y)),
-                        0.0,
-                        dim,
-                    );
-
-                    painter.rect_stroke(
-                        selection_rect,
-                        0.0,
-                        egui::Stroke::new(2.0, egui::Color32::from_rgb(56, 189, 248)),
-                        egui::StrokeKind::Inside,
-                    );
-
-                    let target_preview = map_selection_rect_to_capture_region(
-                        image_rect,
-                        selection_rect,
-                        self.picker_image_size,
-                        read_capture_target(&self.capture_target),
-                    );
-
-                    painter.text(
-                        egui::pos2(selection_rect.min.x + 8.0, selection_rect.min.y - 8.0),
-                        egui::Align2::LEFT_BOTTOM,
-                        format!(
-                            "x={} y={} w={} h={}",
-                            target_preview.x,
-                            target_preview.y,
-                            target_preview.width,
-                            target_preview.height
-                        ),
-                        egui::TextStyle::Body.resolve(ui.style()),
-                        egui::Color32::WHITE,
-                    );
-
-                    apply_clicked = ctx.input(|input| input.key_pressed(egui::Key::Enter));
-                    if apply_clicked {
-                        self.apply_selection_rect(image_rect, selection_rect);
+                    if self.details_expanded {
+                        ui.add_space(6.0);
+                        self.render_inline_panel(ui, false);
                     }
-                }
-
-                let cancel_rect = egui::Rect::from_min_size(
-                    egui::pos2(panel_rect.max.x - 130.0, panel_rect.min.y + 16.0),
-                    egui::vec2(110.0, 32.0),
-                );
-                cancel_clicked = ui
-                    .put(cancel_rect, egui::Button::new("Cancel (Esc)"))
-                    .clicked();
+                });
             });
+    }
 
-        if apply_clicked {
-            self.stop_fullscreen_snip(ctx, false);
-            return;
+    fn render_vertical_bar(&mut self, ctx: &egui::Context) {
+        let title_color = egui::Color32::from_rgb(34, 211, 238);
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(11, 18, 32))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(30, 41, 59)))
+                    .inner_margin(egui::Margin::symmetric(6, 8)),
+            )
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        egui::RichText::new("⚡")
+                            .color(title_color)
+                            .heading(),
+                    );
+                    ui.label(
+                        egui::RichText::new("AlphaLane")
+                            .color(title_color)
+                            .small()
+                            .strong(),
+                    );
+                    ui.separator();
+
+                    let (indicator, color) = if self.snip_in_progress {
+                        ("⏳", egui::Color32::YELLOW)
+                    } else {
+                        ("●", egui::Color32::from_rgb(34, 197, 94))
+                    };
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgb(15, 23, 42))
+                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(51, 65, 85)))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.colored_label(color, indicator);
+                                ui.label(egui::RichText::new(truncate_str(&self.status, 30)).small());
+                            });
+                        });
+
+                    if !self.summary.is_empty() {
+                        ui.separator();
+                        ui.label(egui::RichText::new(truncate_str(&self.summary, 80)).small());
+                    }
+
+                    ui.add_space(8.0);
+
+                    #[cfg(target_os = "windows")]
+                    {
+                        let label = if self.snip_in_progress { "⏳" } else { "✂ Snip" };
+                        if ui
+                            .button(label)
+                            .on_hover_text("Open Windows snipping tool (Ctrl+Shift+S)")
+                            .clicked()
+                            && !self.snip_in_progress
+                        {
+                            self.trigger_snip();
+                        }
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    if ui.button("✂ Select").clicked() {
+                        self.status = "Native snip is Windows-only.".to_string();
+                    }
+
+                    ui.add_space(4.0);
+                    let close_btn = egui::Button::new(
+                        egui::RichText::new("✕").small().color(egui::Color32::WHITE),
+                    )
+                    .fill(egui::Color32::from_rgb(185, 28, 28));
+                    if ui
+                        .add(close_btn)
+                        .on_hover_text("Close AlphaLane")
+                        .clicked()
+                    {
+                        self.running.store(false, Ordering::Relaxed);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+
+                    ui.add_space(4.0);
+                    let panel_label = if self.details_expanded { "▾ Panel" } else { "▸ Panel" };
+                    if ui
+                        .button(panel_label)
+                        .on_hover_text("Show/hide inline controls and response section")
+                        .clicked()
+                    {
+                        self.details_expanded = !self.details_expanded;
+                        self.apply_bar_viewport(ctx);
+                    }
+
+                    if self.details_expanded {
+                        ui.separator();
+                        self.render_inline_panel(ui, true);
+                    }
+                });
+            });
+    }
+
+    fn carousel_cards(&self) -> Vec<String> {
+        let mut cards = Vec::new();
+        if !self.summary.trim().is_empty() {
+            cards.push(self.summary.clone());
+        }
+        if !self.context_response.trim().is_empty() {
+            cards.push(self.context_response.clone());
+        }
+        if !self.signals.is_empty() {
+            cards.push(self.signals.join(" • "));
+        }
+        if !self.suggestions.is_empty() {
+            cards.push(self.suggestions.join(" • "));
+        }
+        cards
+    }
+
+    fn render_inline_panel(&mut self, ui: &mut egui::Ui, compact: bool) {
+        let mut monitor = self.monitor_enabled.load(Ordering::Relaxed);
+        let mut display_ready = self.display_selected.load(Ordering::Relaxed);
+        let target = read_capture_target(&self.capture_target);
+        let mut display = target.display_index as i64;
+
+        let mut settings_row = |ui: &mut egui::Ui| {
+            ui.label(egui::RichText::new("Bar").small().strong());
+            for pos in ["top", "bottom", "left", "right"] {
+                if ui
+                    .selectable_label(self.bar_position == pos, pos)
+                    .clicked()
+                    && self.bar_position != pos
+                {
+                    self.bar_position = pos.to_string();
+                    self.apply_bar_viewport(ui.ctx());
+                }
+            }
+
+            ui.separator();
+            ui.label(egui::RichText::new("Display").small().strong());
+            if ui
+                .add(egui::DragValue::new(&mut display).range(0..=16))
+                .on_hover_text("Monitor index")
+                .changed()
+            {
+                write_capture_target(
+                    &self.capture_target,
+                    CaptureTarget {
+                        display_index: display.max(0) as usize,
+                        ..target
+                    },
+                );
+                self.display_selected.store(false, Ordering::Relaxed);
+                display_ready = false;
+                self.status = "Display changed; arm it before polling.".to_string();
+            }
+
+            if ui
+                .toggle_value(&mut display_ready, "Display Armed")
+                .on_hover_text("Required before auto-monitor calls Claude")
+                .changed()
+            {
+                self.display_selected.store(display_ready, Ordering::Relaxed);
+            }
+
+            if ui.toggle_value(&mut monitor, "Auto Monitor").changed() {
+                self.monitor_enabled.store(monitor, Ordering::Relaxed);
+                self.status = if monitor {
+                    "Auto-monitor enabled (30s interval).".to_string()
+                } else {
+                    "Auto-monitor disabled.".to_string()
+                };
+            }
+
+            if ui.toggle_value(&mut self.carousel_auto_play, "Play Response").changed() {
+                if self.carousel_auto_play {
+                    self.response_cycle_complete = false;
+                    self.last_carousel_advance = Instant::now();
+                }
+            }
+
+            if ui
+                .small_button("↺")
+                .on_hover_text("Replay response from card 1")
+                .clicked()
+            {
+                self.carousel_index = 0;
+                self.carousel_auto_play = true;
+                self.response_cycle_complete = false;
+                self.ticker_offset = 0.0;
+                self.ticker_last_tick = Instant::now();
+                self.last_carousel_advance = Instant::now();
+            }
+        };
+
+        if compact {
+            ui.horizontal_wrapped(|ui| settings_row(ui));
+        } else {
+            egui::ScrollArea::horizontal()
+                .max_height(28.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| settings_row(ui));
+                });
         }
 
-        if cancel_clicked {
-            self.stop_fullscreen_snip(ctx, true);
+        if !self.health.is_empty() {
+            ui.add_space(4.0);
+            ui.collapsing("Health", |ui| {
+                for check in &self.health {
+                    ui.horizontal(|ui| {
+                        render_health_badge(ui, check.ok);
+                        ui.label(egui::RichText::new(&check.name).small().strong());
+                    });
+                    ui.label(egui::RichText::new(&check.detail).small());
+                }
+            });
+        }
+
+        let cards = self.carousel_cards();
+        if cards.is_empty() {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("No Claude response yet.").small());
+            return;
+        }
+        if self.carousel_index >= cards.len() {
+            self.carousel_index = 0;
+        }
+
+        let mut interacted = false;
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let prev = ui.button("◀").on_hover_text("Previous card").clicked();
+            ui.label(
+                egui::RichText::new(format!(
+                    "Card {}/{}",
+                    self.carousel_index + 1,
+                    cards.len()
+                ))
+                .small()
+                .strong(),
+            );
+            let next = ui.button("▶").on_hover_text("Next card").clicked();
+
+            if prev {
+                interacted = true;
+                if self.carousel_index == 0 {
+                    self.carousel_index = cards.len().saturating_sub(1);
+                } else {
+                    self.carousel_index -= 1;
+                }
+            }
+            if next {
+                interacted = true;
+                self.carousel_index = (self.carousel_index + 1) % cards.len();
+            }
+        });
+
+        let active_text = if self.response_cycle_complete {
+            if self.help_question.trim().is_empty() {
+                "Can I assist with this now?".to_string()
+            } else {
+                self.help_question.clone()
+            }
+        } else {
+            cards[self.carousel_index].clone()
+        };
+        let marquee_text = prettify_response_text(&active_text);
+        let card_frame = egui::Frame::new()
+            .fill(egui::Color32::from_rgb(15, 23, 42))
+            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(51, 65, 85)))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                let ticker_h = if compact { 30.0 } else { 24.0 };
+                let available_w = ui.available_width();
+                let (rect, _response) =
+                    ui.allocate_exact_size(egui::vec2(available_w, ticker_h), egui::Sense::hover());
+
+                let now = Instant::now();
+                let dt = now.duration_since(self.ticker_last_tick).as_secs_f32();
+                self.ticker_last_tick = now;
+
+                let speed = if compact { 84.0 } else { 72.0 };
+                self.ticker_offset += speed * dt;
+
+                let font_id = egui::FontId::proportional(if compact { 14.0 } else { 13.0 });
+                let color = if self.response_cycle_complete {
+                    egui::Color32::from_rgb(196, 181, 253)
+                } else {
+                    egui::Color32::from_rgb(191, 219, 254)
+                };
+                let galley = ui
+                    .painter()
+                    .layout_no_wrap(marquee_text.clone(), font_id, color);
+                let text_w = galley.size().x;
+
+                let mut x = rect.right() - self.ticker_offset;
+                if x + text_w < rect.left() {
+                    self.ticker_offset = 0.0;
+                    x = rect.right();
+                }
+
+                let y = rect.center().y - galley.size().y * 0.5;
+                let painter = ui.painter().with_clip_rect(rect);
+                painter.galley(egui::pos2(x, y), galley, color);
+            });
+        let hovered = card_frame.response.hovered();
+
+        ui.add_space(4.0);
+        if !self.response_cycle_complete {
+            ui.label(
+                egui::RichText::new("Assistant question appears when response playback completes.")
+                    .small()
+                    .color(egui::Color32::from_rgb(148, 163, 184)),
+            );
+        }
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for idx in 0..cards.len() {
+                let dot = if idx == self.carousel_index { "●" } else { "○" };
+                if ui.button(dot).clicked() {
+                    interacted = true;
+                    self.carousel_index = idx;
+                }
+            }
+        });
+
+        if interacted {
+            self.last_carousel_advance = Instant::now();
+            self.ticker_offset = 0.0;
+            self.ticker_last_tick = Instant::now();
+            self.response_cycle_complete = false;
+        }
+
+        if self.carousel_auto_play
+            && cards.len() > 1
+            && !hovered
+            && self.last_carousel_advance.elapsed() >= CAROUSEL_AUTOPLAY_INTERVAL
+        {
+            if self.carousel_index + 1 < cards.len() {
+                self.carousel_index += 1;
+            } else {
+                self.carousel_auto_play = false;
+                self.response_cycle_complete = true;
+            }
+            self.last_carousel_advance = Instant::now();
+            self.ticker_offset = 0.0;
+            self.ticker_last_tick = Instant::now();
         }
     }
 }
@@ -538,245 +1029,56 @@ impl Drop for AssistantUi {
         self.running.store(false, Ordering::Relaxed);
     }
 }
-
 impl eframe::App for AssistantUi {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
-                UiEvent::Status(message) => {
-                    self.status = message;
-                }
+                UiEvent::Status(msg) => self.status = msg,
                 UiEvent::Insight(insight) => {
-                    self.status = format!(
-                        "Screen changed. {}",
-                        insight.help_question
-                    );
+                    self.snip_in_progress = false;
+                    self.status = "Analysis ready.".to_string();
                     self.summary = insight.summary;
                     self.context_response = insight.context_response;
                     self.help_question = insight.help_question;
                     self.signals = insight.trading_signals;
                     self.suggestions = insight.suggestions;
+                    self.carousel_index = 0;
+                    self.ticker_offset = 0.0;
+                    self.ticker_last_tick = Instant::now();
+                    self.last_carousel_advance = Instant::now();
+                    if !self.details_expanded {
+                        self.details_expanded = true;
+                        self.apply_bar_viewport(ctx);
+                    }
                 }
-                UiEvent::Health(update) => {
-                    self.upsert_health(update);
-                }
-            }
-        }
-
-        if self.fullscreen_snip_mode {
-            self.render_fullscreen_snip(ctx);
-            ctx.request_repaint();
-            return;
-        }
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("AlphaLane Assistant");
-            ui.label(format!("Status: {}", self.status));
-
-            let current_target = read_capture_target(&self.capture_target);
-            ui.label(format!(
-                "Active capture region: display={} x={} y={} w={} h={}",
-                current_target.display_index,
-                current_target.x,
-                current_target.y,
-                current_target.width,
-                current_target.height
-            ));
-
-            ui.horizontal(|ui| {
-                ui.label("Display:");
-                let mut display = current_target.display_index as i64;
-                if ui.add(egui::DragValue::new(&mut display).range(0..=16)).changed() {
-                    let next = CaptureTarget {
-                        display_index: display.max(0) as usize,
-                        ..current_target
+                UiEvent::Health(update) => self.upsert_health(update),
+                #[cfg(target_os = "windows")]
+                UiEvent::SnipDone { success } => {
+                    self.snip_in_progress = false;
+                    self.status = if success {
+                        "Snip captured — analyzing...".to_string()
+                    } else {
+                        "Snip canceled or timed out.".to_string()
                     };
-                    write_capture_target(&self.capture_target, next);
-                    self.status = format!("Switched selector to display {}", next.display_index);
                 }
-            });
-
-            if ui.button("Select Capture Area").clicked() {
-                self.start_snip_picker(ctx, false);
-            }
-
-            if ui.button("Full-Screen Snip Mode").clicked() {
-                self.start_snip_picker(ctx, true);
-            }
-
-            if !self.health.is_empty() {
-                ui.separator();
-                ui.label("Startup health:");
-
-                for section in ["API", "OCR", "Capture", "Config"] {
-                    let section_items = self
-                        .health
-                        .iter()
-                        .filter(|check| health_section_for(&check.name) == section)
-                        .collect::<Vec<_>>();
-
-                    if section_items.is_empty() {
-                        continue;
-                    }
-
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new(section).strong());
-
-                    for check in section_items {
-                        ui.horizontal(|ui| {
-                            render_health_badge(ui, check.ok);
-                            ui.label(egui::RichText::new(&check.name).strong());
-                        });
-                        ui.label(egui::RichText::new(&check.detail).small());
+                #[cfg(target_os = "windows")]
+                UiEvent::OpenFullscreenSnip => {
+                    if !self.snip_in_progress {
+                        self.trigger_snip();
                     }
                 }
             }
-
-            ui.separator();
-
-            if !self.summary.is_empty() {
-                ui.label(format!("Summary: {}", self.summary));
-            }
-
-            if !self.context_response.is_empty() {
-                ui.label(format!("Claude response: {}", self.context_response));
-            }
-
-            if !self.signals.is_empty() {
-                ui.separator();
-                ui.label("Trading signals:");
-                for signal in &self.signals {
-                    ui.label(format!("- {}", signal));
-                }
-            }
-
-            if !self.help_question.is_empty() {
-                ui.separator();
-                ui.label(format!("Need help prompt: {}", self.help_question));
-            }
-
-            if !self.suggestions.is_empty() {
-                ui.separator();
-                ui.label("Suggestions:");
-                for suggestion in &self.suggestions {
-                    ui.label(format!("- {}", suggestion));
-                }
-            }
-        });
-
-        if self.picker_open {
-            if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
-                self.picker_open = false;
-                self.drag_anchor = None;
-                self.drag_current = None;
-                self.status = "Capture selection canceled.".to_string();
-            }
-
-            let mut keep_open = true;
-            egui::Window::new("Snipping Mode")
-                .open(&mut keep_open)
-                .resizable(true)
-                .default_size(egui::vec2(1200.0, 760.0))
-                .show(ctx, |ui| {
-                    ui.label("Drag to draw a capture box. Press Enter to apply, Esc to cancel.");
-
-                    let Some(texture) = self.picker_texture.as_ref() else {
-                        ui.label("No preview available.");
-                        return;
-                    };
-
-                    let avail = ui.available_size_before_wrap();
-                    let image_size = texture.size_vec2();
-                    let scale = (avail.x / image_size.x)
-                        .min(avail.y / image_size.y)
-                        .max(0.1);
-                    let draw_size = egui::vec2(image_size.x * scale, image_size.y * scale);
-
-                    let response = ui.add(
-                        egui::Image::new(texture)
-                            .fit_to_exact_size(draw_size)
-                            .sense(egui::Sense::click_and_drag()),
-                    );
-
-                    if response.drag_started() {
-                        self.drag_anchor = response.interact_pointer_pos();
-                        self.drag_current = self.drag_anchor;
-                    }
-
-                    if response.dragged() {
-                        self.drag_current = response.interact_pointer_pos();
-                    }
-
-                    if let Some(selection_rect) = current_drag_rect(self.drag_anchor, self.drag_current, response.rect) {
-                        let painter = ui.painter();
-                        let dim = egui::Color32::from_black_alpha(140);
-
-                        painter.rect_filled(
-                            egui::Rect::from_min_max(response.rect.min, egui::pos2(response.rect.max.x, selection_rect.min.y)),
-                            0.0,
-                            dim,
-                        );
-                        painter.rect_filled(
-                            egui::Rect::from_min_max(egui::pos2(response.rect.min.x, selection_rect.max.y), response.rect.max),
-                            0.0,
-                            dim,
-                        );
-                        painter.rect_filled(
-                            egui::Rect::from_min_max(egui::pos2(response.rect.min.x, selection_rect.min.y), egui::pos2(selection_rect.min.x, selection_rect.max.y)),
-                            0.0,
-                            dim,
-                        );
-                        painter.rect_filled(
-                            egui::Rect::from_min_max(egui::pos2(selection_rect.max.x, selection_rect.min.y), egui::pos2(response.rect.max.x, selection_rect.max.y)),
-                            0.0,
-                            dim,
-                        );
-
-                        painter.rect_stroke(
-                            selection_rect,
-                            0.0,
-                            egui::Stroke::new(2.0, egui::Color32::from_rgb(56, 189, 248)),
-                            egui::StrokeKind::Inside,
-                        );
-
-                        let target_preview = map_selection_rect_to_capture_region(
-                            response.rect,
-                            selection_rect,
-                            self.picker_image_size,
-                            read_capture_target(&self.capture_target),
-                        );
-                        ui.label(format!(
-                            "Selection: x={} y={} w={} h={} (display {})",
-                            target_preview.x,
-                            target_preview.y,
-                            target_preview.width,
-                            target_preview.height,
-                            target_preview.display_index
-                        ));
-
-                        let apply_clicked = ui.button("Apply Selection").clicked();
-                        let enter_pressed = ui.input(|input| input.key_pressed(egui::Key::Enter));
-                        if apply_clicked || enter_pressed {
-                            self.apply_selection_rect(response.rect, selection_rect);
-                            self.picker_open = false;
-                            self.drag_anchor = None;
-                            self.drag_current = None;
-                        }
-                    }
-
-                    if ui.button("Cancel").clicked() {
-                        self.picker_open = false;
-                        self.drag_anchor = None;
-                        self.drag_current = None;
-                        self.status = "Capture selection canceled.".to_string();
-                    }
-                });
-            self.picker_open = keep_open;
         }
 
-        ctx.request_repaint_after(Duration::from_millis(250));
+        if self.is_vertical_bar() {
+            self.render_vertical_bar(ctx);
+        } else {
+            self.render_horizontal_bar(ctx);
+        }
+        ctx.request_repaint_after(Duration::from_millis(33));
     }
 }
+
 
 #[derive(Debug, Clone, Copy)]
 struct CaptureTarget {
@@ -804,69 +1106,15 @@ fn write_capture_target(target: &Arc<Mutex<CaptureTarget>>, next: CaptureTarget)
     }
 }
 
-fn capture_display_snapshot(display_index: usize) -> Result<(egui::ColorImage, [usize; 2])> {
-    let screens = Screen::all().context("failed to enumerate displays for region picker")?;
-    let screen = screens
-        .get(display_index)
-        .with_context(|| format!("display index {} is out of range", display_index))?;
-    let image = screen
-        .capture()
-        .context("failed to capture full display for region picker")?;
-
-    let size = [image.width() as usize, image.height() as usize];
-    let color = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
-    Ok((color, size))
-}
-
-fn map_selection_rect_to_capture_region(
-    image_rect: egui::Rect,
-    selection_rect: egui::Rect,
-    image_size: [usize; 2],
-    current_target: CaptureTarget,
-) -> CaptureTarget {
-    let selection_rect = selection_rect.intersect(image_rect);
-    let (ax, ay) = map_point_to_image(selection_rect.min, image_rect, image_size);
-    let (bx, by) = map_point_to_image(selection_rect.max, image_rect, image_size);
-
-    let min_x = ax.min(bx);
-    let max_x = ax.max(bx);
-    let min_y = ay.min(by);
-    let max_y = ay.max(by);
-
-    CaptureTarget {
-        display_index: current_target.display_index,
-        x: min_x as i32,
-        y: min_y as i32,
-        width: (max_x.saturating_sub(min_x)).max(1),
-        height: (max_y.saturating_sub(min_y)).max(1),
-    }
-}
-
-fn current_drag_rect(
-    anchor: Option<egui::Pos2>,
-    current: Option<egui::Pos2>,
-    bounds: egui::Rect,
-) -> Option<egui::Rect> {
-    let (Some(anchor), Some(current)) = (anchor, current) else {
-        return None;
-    };
-
-    Some(egui::Rect::from_two_pos(anchor, current).intersect(bounds))
-}
-
-fn map_point_to_image(point: egui::Pos2, image_rect: egui::Rect, image_size: [usize; 2]) -> (u32, u32) {
-    let nx = ((point.x - image_rect.min.x) / image_rect.width()).clamp(0.0, 1.0);
-    let ny = ((point.y - image_rect.min.y) / image_rect.height()).clamp(0.0, 1.0);
-
-    let w = image_size[0].saturating_sub(1) as f32;
-    let h = image_size[1].saturating_sub(1) as f32;
-    ((nx * w).round() as u32, (ny * h).round() as u32)
-}
-
 enum UiEvent {
     Status(String),
     Insight(AssistantInsight),
     Health(HealthUpdate),
+    /// Sent by the native-snip background thread when the capture is done (or timed out).
+    #[cfg(target_os = "windows")]
+    SnipDone { success: bool },
+    #[cfg(target_os = "windows")]
+    OpenFullscreenSnip,
 }
 
 #[derive(Debug, Clone)]
@@ -874,18 +1122,6 @@ struct HealthUpdate {
     name: String,
     ok: bool,
     detail: String,
-}
-
-fn health_section_for(name: &str) -> &'static str {
-    if name.contains("Claude") || name.contains("API") {
-        "API"
-    } else if name.contains("Tesseract") || name.contains("OCR") {
-        "OCR"
-    } else if name.contains("Screen") || name.contains("Capture") {
-        "Capture"
-    } else {
-        "Config"
-    }
 }
 
 fn render_health_badge(ui: &mut egui::Ui, ok: bool) {
@@ -941,14 +1177,10 @@ fn collect_startup_health(capture_cfg: &CaptureConfig) -> Vec<HealthUpdate> {
         }
     }
 
-    let tesseract_ready = tesseract_probe();
     checks.push(HealthUpdate {
-        name: "Tesseract OCR".to_string(),
-        ok: tesseract_ready.is_ok(),
-        detail: match tesseract_ready {
-            Ok((path, source)) => format!("tesseract ready via {} ({})", source, path.display()),
-            Err(err) => err.to_string(),
-        },
+        name: "OCR".to_string(),
+        ok: true,
+        detail: "disabled intentionally; assistant uses image-only Claude analysis".to_string(),
     });
 
     checks.push(HealthUpdate {
@@ -979,6 +1211,115 @@ fn health_from_screens(capture_cfg: &CaptureConfig, screen_count: Option<usize>)
             detail: "failed to enumerate displays".to_string(),
         },
     }
+}
+
+// ── native snip (Windows: Win+Shift+S + clipboard) ──────────────────────────
+
+/// On Windows: fires Win+Shift+S to open the native snipping tool, then polls
+/// the clipboard for a new image. Sends `SnipDone` back to the UI thread and,
+/// on success, sends `SnipData` to the worker via `snip_tx`.
+///
+#[cfg(target_os = "windows")]
+fn native_snip_and_capture(snip_tx: tokio_mpsc::Sender<SnipData>, ui_tx: Sender<UiEvent>) {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut clipboard = match arboard::Clipboard::new() {
+        Ok(c) => c,
+        Err(err) => {
+            warn!(error = %err, "failed to open clipboard for snip watcher");
+            let _ = ui_tx.send(UiEvent::SnipDone { success: false });
+            return;
+        }
+    };
+
+    // Record what's in clipboard now so we can detect a new image later.
+    let pre_hash: Option<u64> = clipboard.get_image().ok().map(|img| {
+        let mut h = DefaultHasher::new();
+        img.bytes.hash(&mut h);
+        h.finish()
+    });
+
+    // Short delay so the bar UI can update status before we fire the shortcut.
+    std::thread::sleep(Duration::from_millis(150));
+
+    // Simulate Win+Shift+S to open the Windows snipping tool overlay.
+    use rdev::{simulate, EventType, Key};
+    let _ = simulate(&EventType::KeyPress(Key::MetaLeft));
+    let _ = simulate(&EventType::KeyPress(Key::ShiftLeft));
+    let _ = simulate(&EventType::KeyPress(Key::KeyS));
+    std::thread::sleep(Duration::from_millis(80));
+    let _ = simulate(&EventType::KeyRelease(Key::KeyS));
+    let _ = simulate(&EventType::KeyRelease(Key::ShiftLeft));
+    let _ = simulate(&EventType::KeyRelease(Key::MetaLeft));
+
+    // Poll clipboard until a new image appears (user made a selection) or we time out.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        std::thread::sleep(Duration::from_millis(300));
+        if std::time::Instant::now() > deadline {
+            let _ = ui_tx.send(UiEvent::SnipDone { success: false });
+            return;
+        }
+
+        if let Ok(img) = clipboard.get_image() {
+            let hash = {
+                let mut h = DefaultHasher::new();
+                img.bytes.hash(&mut h);
+                h.finish()
+            };
+            if Some(hash) != pre_hash {
+                let data = SnipData {
+                    rgba: img.bytes.into_owned(),
+                    width: img.width as u32,
+                    height: img.height as u32,
+                };
+                let _ = snip_tx.blocking_send(data);
+                let _ = ui_tx.send(UiEvent::SnipDone { success: true });
+                return;
+            }
+        }
+    }
+}
+
+/// Analyse an on-demand snip capture (RGBA bytes) with image-only Claude and post
+/// an `Insight` event back to the UI.
+async fn process_snip_capture(
+    snip: &SnipData,
+    claude: &ClaudeDesktopAnalyzer,
+    interests: &[String],
+    tx: &Sender<UiEvent>,
+) -> Result<()> {
+    let Some(img) =
+        screenshots::image::RgbaImage::from_raw(snip.width, snip.height, snip.rgba.clone())
+    else {
+        return Err(anyhow!("invalid snip image dimensions ({}×{})", snip.width, snip.height));
+    };
+
+    let temp = Builder::new()
+        .prefix("snip-frame-")
+        .suffix(".png")
+        .tempfile()
+        .context("failed to allocate temp file for snip")?;
+
+    img.save(temp.path()).context("failed to save snip frame to temp file")?;
+
+    let analysis_input = "[Image-only analysis mode: OCR disabled]";
+
+    let _ = tx.send(UiEvent::Status("Analyzing snip with Claude...".to_string()));
+
+    match claude.analyze(temp.path(), analysis_input, interests).await {
+        Ok(analysis) => {
+            info!("received Claude analysis for on-demand snip");
+            let _ = tx.send(UiEvent::Insight(analysis));
+        }
+        Err(err) => {
+            warn!(error = %err, "Claude analysis failed for snip");
+            let _ = tx.send(UiEvent::Status(format!("Snip analysis failed: {err}")));
+        }
+    }
+
+    Ok(())
 }
 
 fn resolve_api_key(api_key: Option<&str>, api_key_env: &str) -> Result<String> {

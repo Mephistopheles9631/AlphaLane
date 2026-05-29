@@ -4,6 +4,7 @@ use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::{env, fs, path::Path};
+use tracing::warn;
 
 use crate::{
     config::{CaptureConfig, ClaudeConfig},
@@ -165,8 +166,13 @@ impl ClaudeVisionEngine {
             .collect::<Vec<_>>()
             .join("\n");
 
-        let decision = serde_json::from_str::<ClaudeDecision>(&text_blob)
-            .context("Claude response was not valid JSON decision output")?;
+        let decision = match parse_claude_capture_decision(&text_blob) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                warn!(error = %err, "Claude returned non-JSON capture decision; using plain-text fallback");
+                fallback_capture_decision_from_text(&text_blob, &cfg.keywords)
+            }
+        };
 
         Ok(AnalysisResult {
             matched: decision.matched,
@@ -203,6 +209,120 @@ fn resolve_api_key(api_key: Option<&str>, api_key_env: &str) -> Result<String> {
 
 fn default_prompt() -> String {
     "Analyze the screenshot + OCR text and decide if this likely contains a trade signal. Return ONLY strict JSON with shape: {\"matched\": boolean, \"lines\": string[], \"reason\": string}. If uncertain, set matched=false.".to_string()
+}
+
+fn parse_claude_capture_decision(text_blob: &str) -> Result<ClaudeDecision> {
+    if let Ok(parsed) = serde_json::from_str::<ClaudeDecision>(text_blob) {
+        return Ok(parsed);
+    }
+
+    let without_fences = strip_markdown_fences(text_blob);
+    if let Ok(parsed) = serde_json::from_str::<ClaudeDecision>(&without_fences) {
+        return Ok(parsed);
+    }
+
+    if let Some(json_block) = extract_first_json_object(&without_fences)
+        && let Ok(parsed) = serde_json::from_str::<ClaudeDecision>(&json_block)
+    {
+        return Ok(parsed);
+    }
+
+    Err(anyhow!(
+        "could not parse capture JSON decision from Claude response: {}",
+        text_blob.chars().take(240).collect::<String>()
+    ))
+}
+
+fn strip_markdown_fences(input: &str) -> String {
+    let trimmed = input.trim();
+    if !trimmed.starts_with("```") {
+        return trimmed.to_string();
+    }
+
+    let mut lines = trimmed.lines();
+    let _ = lines.next();
+    let mut body = lines.collect::<Vec<_>>().join("\n");
+    if let Some(idx) = body.rfind("```") {
+        body.truncate(idx);
+    }
+
+    body
+}
+
+fn extract_first_json_object(input: &str) -> Option<String> {
+    let mut depth = 0usize;
+    let mut start_idx = None;
+
+    for (idx, ch) in input.char_indices() {
+        match ch {
+            '{' => {
+                if depth == 0 {
+                    start_idx = Some(idx);
+                }
+                depth += 1;
+            }
+            '}' => {
+                if depth == 0 {
+                    continue;
+                }
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(start) = start_idx {
+                        return Some(input[start..=idx].to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+fn fallback_capture_decision_from_text(text_blob: &str, keywords: &[String]) -> ClaudeDecision {
+    let cleaned = text_blob.trim();
+    if cleaned.is_empty() {
+        return ClaudeDecision {
+            matched: false,
+            lines: Vec::new(),
+            reason: "Claude returned empty/non-JSON output".to_string(),
+        };
+    }
+
+    let lower = cleaned.to_ascii_lowercase();
+    let negative_hint = lower.contains("no signal")
+        || lower.contains("no trade")
+        || lower.contains("matched: false")
+        || lower.contains("\"matched\": false");
+
+    let positive_hint = lower.contains("signal")
+        || lower.contains("buy")
+        || lower.contains("sell")
+        || lower.contains("entry")
+        || lower.contains("stop loss")
+        || lower.contains("take profit")
+        || lower.contains("matched: true")
+        || lower.contains("\"matched\": true");
+
+    let matched = if negative_hint {
+        false
+    } else {
+        positive_hint || text_contains_keywords(cleaned, keywords)
+    };
+
+    let lines = cleaned
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(12)
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>();
+
+    ClaudeDecision {
+        matched,
+        lines,
+        reason: "Claude returned non-JSON output; inferred result from plain text".to_string(),
+    }
 }
 
 #[derive(Serialize)]
